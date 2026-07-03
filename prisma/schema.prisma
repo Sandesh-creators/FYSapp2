@@ -1,0 +1,235 @@
+// FYSapp — Fix Your Stuff
+// Schema: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enums ----------
+// SQLite has no native enums; we use String + app-level union types in src/types.
+// Allowed values are documented on each field.
+
+// ---------- Users ----------
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  phone        String?
+  // "CUSTOMER" | "PROFESSIONAL" | "ADMIN"
+  role         String   @default("CUSTOMER")
+  avatarUrl    String?
+  banned       Boolean  @default(false)
+  bannedReason String?
+
+  // Customer-specific
+  streetAddress     String?
+  city              String?
+  state             String?
+  zipCode           String?
+  // JSON array of saved payment methods (PCI-safe mock gateway — only masked
+  // values are stored, never raw card numbers):
+  // [{ id, brand, last4, expMonth, expYear, holderName }]
+  paymentMethods    String?  @default("[]")
+  defaultPaymentId  String?
+
+  // Professional-specific
+  // "PENDING" | "VERIFIED" | "REJECTED"
+  verificationStatus String? // null for non-professionals
+  verifiedAt         DateTime?
+  verifiedById       String?
+  specialties        String? // comma-separated: "PLUMBING,ELECTRICAL"
+  travelRadiusKm     Int?
+  // JSON: { "mon": {"start":"08:00","end":"18:00"}, ... }
+  workingHours       String?
+  retailShopAddress  String?
+  serviceAreas       String? // comma-separated cities/zip codes
+  // Mock direct-deposit / payout (PCI-safe: only masked values are stored)
+  // JSON: { accountHolder, bankName, accountLast4, routingLast4, currency }
+  payoutDetails      String?
+  // null | "UNSET" | "PENDING" | "VERIFIED"
+  payoutStatus       String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // relations
+  ticketsAsCustomer        Ticket[]   @relation("TicketCustomer")
+  ticketsAsProfessional    Ticket[]   @relation("ProTickets")
+  ticketUpdates            TicketUpdate[]
+  credentials              Credential[] @relation("CredOwner")
+  credentialsReviewed      Credential[] @relation("CredReviewedBy")
+  aiConversations          AiConversation[]
+  notificationsReceived    Notification[]  @relation("NotifRecipient")
+  auditLogsActor           AuditLog[]	   @relation("AuditActor")
+  auditLogsTarget          AuditLog[]      @relation("AuditTarget")
+  payouts                  Payout[]       @relation("ProPayouts")
+
+  @@index([role])
+}
+
+// ---------- Tickets ----------
+model Ticket {
+  id              String   @id @default(cuid())
+  // human-friendly: TK-2026-0001
+  ticketNumber    String   @unique
+  customerId      String
+  professionalId  String?
+
+  // "PENDING" | "ACTIVE" | "SOLVED"
+  status          String   @default("PENDING")
+  // "PLUMBING" | "ELECTRICAL" | "HVAC" | "APPLIANCE" | "GENERAL"
+  category        String   @default("GENERAL")
+
+  title           String
+  shortDescription String
+  fullDescription String
+
+  // AI / minor-problem flow:
+  // null = not yet reviewed by pro; false = pro declined; true = pro flagged as minor
+  minorFlag       Boolean?
+  // true once AI verifies the ticket can be auto-troubleshooted
+  aiVerifiedMinor Boolean  @default(false)
+
+  // location context for matching
+  city            String?
+  zipCode         String?
+
+  createdAt   DateTime @default(now())
+  assignedAt  DateTime?
+  resolvedAt  DateTime?
+
+  customer     User    @relation("TicketCustomer", fields: [customerId], references: [id])
+  professional User?   @relation("ProTickets", fields: [professionalId], references: [id])
+  updates      TicketUpdate[]
+  conversations AiConversation[]
+  notifications Notification[]
+  payout       Payout?
+
+  @@index([status])
+  @@index([professionalId])
+  @@index([customerId])
+}
+
+model TicketUpdate {
+  id        String   @id @default(cuid())
+  ticketId  String
+  authorId  String?
+  // "CUSTOMER" | "PROFESSIONAL" | "ADMIN" | "SYSTEM"
+  authorRole String
+  // "NOTE" | "STATUS_CHANGE" | "MINOR_FLAG" | "AI_VERIFIED" | "REASSIGN" | "RESOLVE"
+  type      String
+  message   String
+  createdAt DateTime @default(now())
+
+  ticket Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author User?  @relation(fields: [authorId], references: [id])
+
+  @@index([ticketId])
+}
+
+// ---------- Credentials (Professional verification) ----------
+model Credential {
+  id              String   @id @default(cuid())
+  professionalId  String
+  // "LICENSE" | "CERTIFICATION"
+  type            String
+  title           String
+  // specialty tag, e.g. "PLUMBING"
+  specialty       String
+  filePath        String
+  // "PENDING" | "VERIFIED" | "REJECTED"
+  status          String   @default("PENDING")
+  reviewedById    String?
+  reviewedAt      DateTime?
+  rejectionReason String?
+  createdAt       DateTime @default(now())
+
+  professional User? @relation("CredOwner", fields: [professionalId], references: [id])
+  reviewedBy   User?       @relation("CredReviewedBy", fields: [reviewedById], references: [id])
+
+  @@index([professionalId])
+  @@index([status])
+}
+
+// ---------- AI conversations ----------
+model AiConversation {
+  id         String   @id @default(cuid())
+  ticketId   String
+  customerId String
+  // JSON array of { role: "user"|"assistant", content: string, ts: ISO }
+  messages   String   @default("[]")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  ticket   Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  customer User   @relation(fields: [customerId], references: [id])
+
+  @@index([ticketId])
+}
+
+// ---------- Notifications (log stub for email/SMS) ----------
+model Notification {
+  id            String   @id @default(cuid())
+  // "EMAIL" | "SMS" | "IN_APP"
+  channel       String
+  // "ADMIN" | "CUSTOMER" | "PROFESSIONAL"
+  recipientRole String
+  recipientId   String?
+  recipientEmail String?
+  recipientPhone String?
+  subject       String
+  body          String
+  ticketId      String?
+  // "BREACH_ALERT" | "REASSURANCE" | "PRO_URGENT" | "GENERAL"
+  kind          String   @default("GENERAL")
+  createdAt     DateTime @default(now())
+
+  recipient User?   @relation("NotifRecipient", fields: [recipientId], references: [id])
+  ticket    Ticket? @relation(fields: [ticketId], references: [id])
+
+  @@index([ticketId])
+  @@index([recipientRole])
+}
+
+// ---------- Audit log ----------
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  // "BAN_USER" | "REASSIGN_TICKET" | "VERIFY_PRO" | "REJECT_PRO" | "SYSTEM"
+  action    String
+  targetId  String?
+  detail    String?
+  createdAt DateTime @default(now())
+
+  actor  User?  @relation("AuditActor", fields: [actorId], references: [id])
+  target User?  @relation("AuditTarget", fields: [targetId], references: [id])
+
+  @@index([actorId])
+}
+
+// ---------- Payouts (professional earnings ledger) ----------
+model Payout {
+  id             String   @id @default(cuid())
+  professionalId String
+  ticketId       String?  @unique // linked to the resolved ticket (one-to-one)
+  amountCents    Int
+  currency       String   @default("USD")
+  // "PENDING" | "PAID" | "FAILED"
+  status         String   @default("PENDING")
+  // mock transaction reference, e.g. "PO-2026-0001"
+  reference      String?
+  createdAt      DateTime @default(now())
+  paidAt         DateTime?
+
+  professional User    @relation("ProPayouts", fields: [professionalId], references: [id])
+  ticket      Ticket? @relation(fields: [ticketId], references: [id])
+
+  @@index([professionalId])
+  @@index([status])
+}
